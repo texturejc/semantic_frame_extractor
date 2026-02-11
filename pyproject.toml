@@ -8,14 +8,15 @@ repository = "https://github.com/chanind/frame-semantic-transformer"
 authors = ["David Chanin <chanindav@gmail.com>"]
 
 [tool.poetry.dependencies]
-python = "^3.8"
+python = "^3.9"
 nltk = "^3.7"
-transformers = "^4.18.0"
-pytorch-lightning = "^1.6.2"
+transformers = "^4.37.0"
+pytorch-lightning = "^2.1.0"
 tqdm = "^4.64.0"
 sentencepiece = "^0.1.97"
 protobuf = "^3.20.1"
 nlpaug = "^1.1.11"
+accelerate = "^0.25.0"
 
 [tool.poetry.dev-dependencies]
 pytest = "^5.2"

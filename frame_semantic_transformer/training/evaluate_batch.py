@@ -14,6 +14,7 @@ from frame_semantic_transformer.data.tasks.ArgumentsExtractionSample import (
 from frame_semantic_transformer.data.tasks.FrameClassificationSample import (
     FrameClassificationSample,
 )
+from frame_semantic_transformer.data.tasks.JointFrameSample import JointFrameSample
 from frame_semantic_transformer.data.tasks.TaskSample import TaskSample
 from frame_semantic_transformer.data.tasks.TriggerIdentificationSample import (
     TriggerIdentificationSample,
@@ -48,6 +49,7 @@ TASK_SAMPLE_CLASS_MAP: dict[str, Type[TaskSample]] = {
     "args_extraction": ArgumentsExtractionSample,
     "frame_classification": FrameClassificationSample,
     "trigger_identification": TriggerIdentificationSample,
+    "joint_frame": JointFrameSample,
 }
 
 

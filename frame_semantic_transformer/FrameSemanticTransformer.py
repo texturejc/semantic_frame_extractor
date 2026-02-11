@@ -22,6 +22,7 @@ from frame_semantic_transformer.predict import batch_predict
 from frame_semantic_transformer.data.tasks import (
     ArgumentsExtractionTask,
     FrameClassificationTask,
+    JointFrameTask,
     Task,
     TriggerIdentificationTask,
 )
@@ -280,3 +281,128 @@ class FrameSemanticTransformer:
                     DetectFramesResult(sentence, trigger_locations=[], frames=[])
                 )
         return results
+
+    def detect_frames_joint(self, sentence: str) -> DetectFramesResult:
+        """
+        Detect frames using end-to-end joint model (single-pass inference).
+
+        This method uses a model trained with joint_mode=True that predicts
+        all frames, triggers, and arguments in a single forward pass.
+
+        Args:
+            sentence: The input sentence to analyze
+
+        Returns:
+            DetectFramesResult containing detected frames and their arguments
+        """
+        return self.detect_frames_joint_bulk([sentence])[0]
+
+    def detect_frames_joint_bulk(
+        self, sentences: Iterable[str]
+    ) -> list[DetectFramesResult]:
+        """
+        Detect frames for multiple sentences using end-to-end joint model.
+
+        This method uses a model trained with joint_mode=True that predicts
+        all frames, triggers, and arguments in a single forward pass, eliminating
+        the cascade of three separate predictions.
+
+        Args:
+            sentences: Iterable of input sentences to analyze
+
+        Returns:
+            List of DetectFramesResult, one per input sentence
+        """
+        sentences_list = list(sentences)
+        results: list[DetectFramesResult] = []
+
+        # Process in batches
+        for batch_start in range(0, len(sentences_list), self.batch_size):
+            batch = sentences_list[batch_start : batch_start + self.batch_size]
+
+            # Create joint tasks for each sentence
+            tasks = [JointFrameTask(text=sent) for sent in batch]
+            inputs = [task.get_input() for task in tasks]
+
+            # Get predictions
+            batch_results = self._batch_predict(inputs)
+
+            # Parse each result
+            for task, preds in zip(
+                tasks, chunk_list(batch_results, self.predictions_per_sample)
+            ):
+                parsed_frames = JointFrameTask.parse_output(preds, self.loader_cache)
+                result = self._convert_joint_to_result(task.text, parsed_frames)
+                results.append(result)
+
+        return results
+
+    def _convert_joint_to_result(
+        self, sentence: str, parsed_frames: list
+    ) -> DetectFramesResult:
+        """
+        Convert parsed joint frames to DetectFramesResult format.
+
+        Args:
+            sentence: Original sentence
+            parsed_frames: List of ParsedFrame from JointFrameTask.parse_output
+
+        Returns:
+            DetectFramesResult with frames and trigger locations
+        """
+        frame_results: list[FrameResult] = []
+        trigger_locations: list[int] = []
+
+        for parsed_frame in parsed_frames:
+            # Find trigger location in sentence
+            trigger_loc = self._find_trigger_location(
+                sentence, parsed_frame.trigger_text
+            )
+            if trigger_loc >= 0:
+                trigger_locations.append(trigger_loc)
+
+            # Convert frame elements
+            frame_elements = [
+                FrameElementResult(name=elem_name, text=elem_text)
+                for elem_name, elem_text in parsed_frame.frame_elements
+            ]
+
+            frame_results.append(
+                FrameResult(
+                    name=parsed_frame.frame_name,
+                    trigger_location=trigger_loc,
+                    frame_elements=frame_elements,
+                )
+            )
+
+        return DetectFramesResult(
+            sentence=sentence,
+            trigger_locations=trigger_locations,
+            frames=frame_results,
+        )
+
+    def _find_trigger_location(self, sentence: str, trigger_text: str) -> int:
+        """
+        Find the character index of a trigger word in a sentence.
+
+        Args:
+            sentence: The full sentence
+            trigger_text: The trigger word/phrase to find
+
+        Returns:
+            Character index of the trigger, or -1 if not found
+        """
+        if not trigger_text:
+            return -1
+
+        # Try exact match first
+        idx = sentence.find(trigger_text)
+        if idx >= 0:
+            return idx
+
+        # Try case-insensitive match
+        idx = sentence.lower().find(trigger_text.lower())
+        if idx >= 0:
+            return idx
+
+        return -1

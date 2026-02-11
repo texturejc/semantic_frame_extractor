@@ -6,6 +6,8 @@ from .FrameClassificationSample import FrameClassificationSample
 from .FrameClassificationTask import FrameClassificationTask
 from .TriggerIdentificationSample import TriggerIdentificationSample
 from .TriggerIdentificationTask import TriggerIdentificationTask
+from .JointFrameTask import JointFrameTask, ParsedFrame
+from .JointFrameSample import JointFrameSample
 
 __all__ = (
     "Task",
@@ -16,4 +18,7 @@ __all__ = (
     "FrameClassificationTask",
     "TriggerIdentificationSample",
     "TriggerIdentificationTask",
+    "JointFrameTask",
+    "JointFrameSample",
+    "ParsedFrame",
 )

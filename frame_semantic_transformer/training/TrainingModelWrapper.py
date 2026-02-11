@@ -2,19 +2,25 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 from os import path, makedirs
-from typing import Any
+from typing import Any, Literal, Optional
 
 import numpy as np
 import pytorch_lightning as pl
 import torch
-from torch.optim.lr_scheduler import ExponentialLR
-from transformers import T5ForConditionalGeneration, T5TokenizerFast
+from torch.optim.lr_scheduler import ExponentialLR, OneCycleLR
+from transformers import (
+    T5ForConditionalGeneration,
+    T5TokenizerFast,
+    get_cosine_schedule_with_warmup,
+)
 from torch.optim import AdamW
 
 from frame_semantic_transformer.data.LoaderDataCache import LoaderDataCache
 from frame_semantic_transformer.data.data_utils import trim_batch
 from frame_semantic_transformer.training.ModelRecorder import ModelRecorder
 from .evaluate_batch import TaskEvalResults, calc_eval_metrics, evaluate_batch
+
+LRSchedulerType = Literal["exponential", "cosine_warmup", "one_cycle"]
 
 
 class TrainingModelWrapper(pl.LightningModule):
@@ -34,6 +40,9 @@ class TrainingModelWrapper(pl.LightningModule):
     lr_gamma: float
     log_eval_failures: bool
     model_recorder: ModelRecorder
+    lr_scheduler_type: LRSchedulerType
+    warmup_ratio: float
+    num_training_steps: Optional[int]
 
     def __init__(
         self,
@@ -47,6 +56,9 @@ class TrainingModelWrapper(pl.LightningModule):
         lr_gamma: float = 1.0,
         log_eval_failures: bool = False,
         remove_non_optimal_models: bool = True,
+        lr_scheduler_type: LRSchedulerType = "cosine_warmup",
+        warmup_ratio: float = 0.1,
+        num_training_steps: Optional[int] = None,
     ):
         super().__init__()
         self.lr = lr
@@ -61,6 +73,15 @@ class TrainingModelWrapper(pl.LightningModule):
         self.log_eval_failures = log_eval_failures
         self.model_recorder = ModelRecorder(output_dir)
         self.remove_non_optimal_models = remove_non_optimal_models
+        self.lr_scheduler_type = lr_scheduler_type
+        self.warmup_ratio = warmup_ratio
+        self.num_training_steps = num_training_steps
+
+        # PL 2.x: store step outputs for epoch-end aggregation
+        self.training_step_outputs: list[Any] = []
+        self.validation_step_outputs: list[Any] = []
+        self.test_step_outputs: list[Any] = []
+        self.average_validation_loss: float = 0.0
 
     def forward(
         self,
@@ -92,14 +113,13 @@ class TrainingModelWrapper(pl.LightningModule):
             on_step=True,
             batch_size=len(batch["input_ids"]),
         )
+        # PL 2.x: store for epoch-end aggregation
+        self.training_step_outputs.append({"loss": loss})
         return loss
 
     def validation_step(self, batch: Any, _batch_idx: int) -> Any:  # type: ignore
         output = self._step(batch)
         loss = output.loss
-        if self.current_epoch < self.skip_initial_epochs_validation:
-            return {"loss": loss}
-        metrics = evaluate_batch(self.model, self.tokenizer, batch, self.loader_cache)
         self.log(
             "val_loss",
             loss,
@@ -109,7 +129,16 @@ class TrainingModelWrapper(pl.LightningModule):
             on_step=True,
             batch_size=len(batch["input_ids"]),
         )
-        return {"loss": loss, "metrics": metrics}
+        if self.current_epoch < self.skip_initial_epochs_validation:
+            result = {"loss": loss}
+        else:
+            metrics = evaluate_batch(
+                self.model, self.tokenizer, batch, self.loader_cache
+            )
+            result = {"loss": loss, "metrics": metrics}
+        # PL 2.x: store for epoch-end aggregation
+        self.validation_step_outputs.append(result)
+        return result
 
     def test_step(self, batch: Any, _batch_idx: int) -> Any:  # type: ignore
         output = self._step(batch)
@@ -122,20 +151,84 @@ class TrainingModelWrapper(pl.LightningModule):
             logger=True,
             batch_size=len(batch["input_ids"]),
         )
-        return {"loss": loss, "metrics": metrics}
+        result = {"loss": loss, "metrics": metrics}
+        # PL 2.x: store for epoch-end aggregation
+        self.test_step_outputs.append(result)
+        return result
 
-    def configure_optimizers(self) -> tuple[list[AdamW], list[ExponentialLR]]:
+    def configure_optimizers(self) -> dict[str, Any]:
         optimizer = AdamW(self.parameters(), lr=self.lr)
-        scheduler = ExponentialLR(optimizer, gamma=self.lr_gamma, verbose=True)
-        return [optimizer], [scheduler]
 
-    def training_epoch_end(self, training_step_outputs: list[Any]) -> None:
-        """save tokenizer and model on epoch end"""
-        self.average_training_loss = np.round(
-            torch.mean(torch.stack([x["loss"] for x in training_step_outputs])).item(),
-            4,
-        )
-        self.log("train_loss", self.average_training_loss)
+        if self.lr_scheduler_type == "exponential":
+            # Legacy behavior for backward compatibility
+            scheduler = ExponentialLR(optimizer, gamma=self.lr_gamma)
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {
+                    "scheduler": scheduler,
+                    "interval": "epoch",
+                },
+            }
+        elif self.lr_scheduler_type == "cosine_warmup":
+            # Modern warmup + cosine decay schedule
+            if self.num_training_steps is None:
+                # Estimate from trainer if available
+                if hasattr(self, "trainer") and self.trainer is not None:
+                    estimated_steps = self.trainer.estimated_stepping_batches
+                else:
+                    # Fall back to a reasonable default
+                    estimated_steps = 10000
+            else:
+                estimated_steps = self.num_training_steps
+
+            num_warmup_steps = int(estimated_steps * self.warmup_ratio)
+            scheduler = get_cosine_schedule_with_warmup(
+                optimizer,
+                num_warmup_steps=num_warmup_steps,
+                num_training_steps=estimated_steps,
+            )
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {
+                    "scheduler": scheduler,
+                    "interval": "step",
+                },
+            }
+        elif self.lr_scheduler_type == "one_cycle":
+            # OneCycleLR for super-convergence
+            if self.num_training_steps is None:
+                if hasattr(self, "trainer") and self.trainer is not None:
+                    total_steps = self.trainer.estimated_stepping_batches
+                else:
+                    total_steps = 10000
+            else:
+                total_steps = self.num_training_steps
+
+            scheduler = OneCycleLR(
+                optimizer,
+                max_lr=self.lr,
+                total_steps=total_steps,
+                pct_start=self.warmup_ratio,
+                anneal_strategy="cos",
+            )
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {
+                    "scheduler": scheduler,
+                    "interval": "step",
+                },
+            }
+        else:
+            raise ValueError(f"Unknown lr_scheduler_type: {self.lr_scheduler_type}")
+
+    def on_train_epoch_end(self) -> None:
+        """Save tokenizer and model on epoch end (PL 2.x hook)"""
+        outputs = self.training_step_outputs
+        if outputs:
+            self.average_training_loss = np.round(
+                torch.mean(torch.stack([x["loss"] for x in outputs])).item(),
+                4,
+            )
         if (
             not self.save_only_last_epoch
             or self.current_epoch == (self.trainer.max_epochs or 0) - 1
@@ -149,54 +242,78 @@ class TrainingModelWrapper(pl.LightningModule):
             )
             if self.remove_non_optimal_models:
                 self.model_recorder.remove_non_optimal_models()
+        # Clear for next epoch
+        self.training_step_outputs.clear()
 
-    def validation_epoch_end(self, validation_step_outputs: list[Any]) -> None:
-        losses = [out["loss"].cpu() for out in validation_step_outputs]
+    def on_validation_epoch_end(self) -> None:
+        """Aggregate validation metrics (PL 2.x hook)"""
+        outputs = self.validation_step_outputs
+        if not outputs:
+            return
+
+        losses = [out["loss"].cpu() for out in outputs]
         self.average_validation_loss = np.round(
             torch.mean(torch.stack(losses)).item(),
             4,
         )
-        self.log("val_loss", self.average_validation_loss)
+
         if self.current_epoch < self.skip_initial_epochs_validation:
-            # no validation metrics to calculate in this epoch, just return early
+            # No validation metrics to calculate in this epoch
+            self.validation_step_outputs.clear()
             return
 
-        metrics = merge_metrics([out["metrics"] for out in validation_step_outputs])
-        self.val_metrics = {}
-        for task_name, results in metrics.items():
-            scores = calc_eval_metrics(results.scores)
-            name = f"val_{task_name}_f1"
-            f_score = scores["f_score"]
-            self.val_metrics[name] = f_score
-            self.log(name, f_score)
-            self.log(f"val_{task_name}_recall", scores["recall"])
-            self.log(f"val_{task_name}_precision", scores["precision"])
+        # Filter outputs that have metrics (skip initial epochs may not have them)
+        outputs_with_metrics = [out for out in outputs if "metrics" in out]
+        if outputs_with_metrics:
+            metrics = merge_metrics([out["metrics"] for out in outputs_with_metrics])
+            self.val_metrics = {}
+            for task_name, results in metrics.items():
+                scores = calc_eval_metrics(results.scores)
+                name = f"val_{task_name}_f1"
+                f_score = scores["f_score"]
+                self.val_metrics[name] = f_score
+                self.log(name, f_score)
+                self.log(f"val_{task_name}_recall", scores["recall"])
+                self.log(f"val_{task_name}_precision", scores["precision"])
 
-        if self.log_eval_failures:
-            log_eval_failures(
-                self.output_dir,
-                f"val_{self.current_epoch}_eval_failures.json",
-                metrics,
-            )
+            if self.log_eval_failures:
+                log_eval_failures(
+                    self.output_dir,
+                    f"val_{self.current_epoch}_eval_failures.json",
+                    metrics,
+                )
 
-    def test_epoch_end(self, test_step_outputs: list[Any]) -> None:
+        # Clear for next epoch
+        self.validation_step_outputs.clear()
+
+    def on_test_epoch_end(self) -> None:
+        """Aggregate test metrics (PL 2.x hook)"""
+        outputs = self.test_step_outputs
+        if not outputs:
+            return
+
         average_test_loss = np.round(
-            torch.mean(torch.stack([x["loss"] for x in test_step_outputs])).item(),
+            torch.mean(torch.stack([x["loss"] for x in outputs])).item(),
             4,
         )
         self.log("test_loss", average_test_loss)
-        metrics = merge_metrics([out["metrics"] for out in test_step_outputs])
+
+        metrics = merge_metrics([out["metrics"] for out in outputs])
         for task_name, results in metrics.items():
             scores = calc_eval_metrics(results.scores)
             self.log(f"test_{task_name}_f1", scores["f_score"])
             self.log(f"test_{task_name}_recall", scores["recall"])
             self.log(f"test_{task_name}_precision", scores["precision"])
+
         if self.log_eval_failures:
             log_eval_failures(
                 self.output_dir,
                 f"test_{self.current_epoch}_eval_failures.json",
                 metrics,
             )
+
+        # Clear for next epoch
+        self.test_step_outputs.clear()
 
 
 def merge_metrics(

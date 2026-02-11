@@ -11,7 +11,11 @@ from pytorch_lightning.callbacks import (
     EarlyStopping,
     TQDMProgressBar,
 )
-from frame_semantic_transformer.constants import DEFAULT_NUM_WORKERS, MODEL_MAX_LENGTH
+from frame_semantic_transformer.constants import (
+    DEFAULT_NUM_WORKERS,
+    MODEL_MAX_LENGTH,
+    DEFAULT_BASE_MODEL,
+)
 from frame_semantic_transformer.data.LoaderDataCache import LoaderDataCache
 
 from frame_semantic_transformer.data.TaskSampleDataset import TaskSampleDataset
@@ -29,21 +33,36 @@ from frame_semantic_transformer.data.tasks_from_annotated_sentences import (
 from frame_semantic_transformer.training.TrainingDataModule import TrainDataModule
 from frame_semantic_transformer.training.TrainingModelWrapper import (
     TrainingModelWrapper,
+    LRSchedulerType,
 )
 
 logger = logging.getLogger(__name__)
 
 
+# Special tokens for joint frame parsing
+JOINT_MODEL_SPECIAL_TOKENS = [
+    "<trig>",
+    "</trig>",
+    "PARSE",
+    "FRAME",
+]
+
+
 def train(
-    base_model: str = "t5-base",
+    base_model: str = DEFAULT_BASE_MODEL,
     batch_size: int = 8,
     max_epochs: int = 10,
     use_gpu: bool = torch.cuda.is_available(),
     output_dir: str = "outputs",
     early_stopping_patience_epochs: int = 0,  # 0 to disable early stopping feature
-    precision: Union[Literal[64, 32, 16], Literal["64", "32", "16", "bf16"]] = 32,
+    precision: Union[
+        Literal[64, 32, 16], Literal["64", "32", "16", "bf16", "16-mixed", "bf16-mixed"]
+    ] = 32,
     lr: float = 1e-4,
     lr_gamma: float = 1.0,
+    lr_scheduler: LRSchedulerType = "cosine_warmup",
+    warmup_ratio: float = 0.1,
+    accumulate_grad_batches: int = 1,
     num_workers: int = DEFAULT_NUM_WORKERS,
     save_only_last_epoch: bool = False,
     balance_tasks: bool = True,
@@ -55,13 +74,25 @@ def train(
     pl_loggers: Optional[list[Logger]] = None,
     resume_from_checkpoint: Optional[str] = None,
     remove_non_optimal_models: bool = True,
+    joint_model: bool = False,
 ) -> tuple[T5ForConditionalGeneration, T5TokenizerFast]:
     device = torch.device("cuda" if use_gpu else "cpu")
-    logger.info("loading base T5 model")
+    logger.info(f"loading base model: {base_model}")
     model = T5ForConditionalGeneration.from_pretrained(base_model).to(device)
     tokenizer = T5TokenizerFast.from_pretrained(
         base_model, model_max_length=MODEL_MAX_LENGTH
     )
+
+    # Add special tokens for joint model
+    if joint_model:
+        logger.info("adding special tokens for joint model")
+        num_added = tokenizer.add_special_tokens(
+            {"additional_special_tokens": JOINT_MODEL_SPECIAL_TOKENS}
+        )
+        if num_added > 0:
+            model.resize_token_embeddings(len(tokenizer))
+            logger.info(f"added {num_added} special tokens, resized embeddings")
+
     if not inference_loader:
         inference_loader = Framenet17InferenceLoader()
     loader_cache = LoaderDataCache(inference_loader)
@@ -70,6 +101,7 @@ def train(
 
     model.config.training_loader = training_loader.name()
     model.config.inference_loader = inference_loader.name()
+    model.config.joint_model = joint_model
 
     inference_loader.setup()
     training_loader.setup()
@@ -80,19 +112,23 @@ def train(
     test_data = training_loader.load_test_data()
 
     train_dataset = TaskSampleDataset(
-        tasks_from_annotated_sentences(training_data, loader_cache),
+        tasks_from_annotated_sentences(
+            training_data, loader_cache, joint_mode=joint_model
+        ),
         tokenizer,
-        balance_tasks=balance_tasks,
+        balance_tasks=balance_tasks if not joint_model else False,
         max_task_duplication_factor=max_task_duplication_factor,
         augmentations=training_loader.get_augmentations(),
     )
     val_dataset = TaskSampleDataset(
-        tasks_from_annotated_sentences(validation_data, loader_cache),
+        tasks_from_annotated_sentences(
+            validation_data, loader_cache, joint_mode=joint_model
+        ),
         tokenizer,
         balance_tasks=False,
     )
     test_dataset = TaskSampleDataset(
-        tasks_from_annotated_sentences(test_data, loader_cache),
+        tasks_from_annotated_sentences(test_data, loader_cache, joint_mode=joint_model),
         tokenizer,
         balance_tasks=False,
     )
@@ -110,6 +146,8 @@ def train(
         tokenizer,
         lr=lr,
         lr_gamma=lr_gamma,
+        lr_scheduler_type=lr_scheduler,
+        warmup_ratio=warmup_ratio,
         output_dir=output_dir,
         save_only_last_epoch=save_only_last_epoch,
         skip_initial_epochs_validation=skip_initial_epochs_validation,
@@ -148,14 +186,14 @@ def train(
         accelerator="gpu" if use_gpu else "cpu",
         devices=1 if use_gpu else "auto",
         precision=precision,
+        accumulate_grad_batches=accumulate_grad_batches,
         log_every_n_steps=1,
         logger=pl_loggers or True,
-        resume_from_checkpoint=resume_from_checkpoint,
     )
 
     logger.info("beginning training")
 
-    # fit trainer
-    trainer.fit(model_wrapper, data_module)
+    # fit trainer (ckpt_path is the PL 2.x way to resume from checkpoint)
+    trainer.fit(model_wrapper, data_module, ckpt_path=resume_from_checkpoint)
 
     return model, tokenizer

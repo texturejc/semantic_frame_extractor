@@ -57,6 +57,17 @@ class LoaderDataCache:
         """
         return normalize_name(name) in self.get_frames_by_name()
 
+    def standardize_frame_name(self, name: str) -> str | None:
+        """
+        Standardize a frame name to its canonical form.
+        Returns None if the frame is not valid.
+        """
+        norm_name = normalize_name(name)
+        frames_by_name = self.get_frames_by_name()
+        if norm_name not in frames_by_name:
+            return None
+        return frames_by_name[norm_name].name
+
     def standardize_element_name(self, name: str) -> str | None:
         """
         Standardize a frame element name
