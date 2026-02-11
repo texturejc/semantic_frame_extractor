@@ -1,0 +1,15 @@
+{
+  "files": {
+    "main.css": "https://chanind.github.io/frame-semantic-transformer/static/css/main.02d470f8.css",
+    "main.js": "https://chanind.github.io/frame-semantic-transformer/static/js/main.7a86a3fa.js",
+    "static/js/787.1587588d.chunk.js": "https://chanind.github.io/frame-semantic-transformer/static/js/787.1587588d.chunk.js",
+    "index.html": "https://chanind.github.io/frame-semantic-transformer/index.html",
+    "main.02d470f8.css.map": "https://chanind.github.io/frame-semantic-transformer/static/css/main.02d470f8.css.map",
+    "main.7a86a3fa.js.map": "https://chanind.github.io/frame-semantic-transformer/static/js/main.7a86a3fa.js.map",
+    "787.1587588d.chunk.js.map": "https://chanind.github.io/frame-semantic-transformer/static/js/787.1587588d.chunk.js.map"
+  },
+  "entrypoints": [
+    "static/css/main.02d470f8.css",
+    "static/js/main.7a86a3fa.js"
+  ]
+}
